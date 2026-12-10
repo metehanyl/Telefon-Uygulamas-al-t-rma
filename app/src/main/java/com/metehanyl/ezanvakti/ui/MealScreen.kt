@@ -215,8 +215,9 @@ private fun expandAiQuery(query: String): String {
 }
 
 /**
- * alQuran.cloud Türkçe Diyanet mealinde arama yapar (birincil).
- * Sonuç 3'ten azsa quran.com API'si yedek olarak devreye girer.
+ * Okuyan mealiyle quran.com'da arama yapar (birincil).
+ * Sonuç 3'ten azsa alQuran.cloud Diyanet yedek olarak devreye girer,
+ * ardından Okuyan metni ayrıca çekilir.
  * isAiMode=true ise sorgu önce Kur'an terminolojisine genişletilir.
  */
 private suspend fun searchVerses(
@@ -227,71 +228,99 @@ private suspend fun searchVerses(
     withContext(Dispatchers.IO) {
         val results = mutableListOf<VerseSearchResult>()
         val seen = mutableSetOf<String>()
+        val okuyanId = resolveOkuyanId()
 
         val effectiveQuery = if (isAiMode) expandAiQuery(query) else query
 
-        // 1. alQuran.cloud — doğrudan Türkçe meal metninde ara
-        fun searchAlQuranCloud(term: String) {
+        // 1. quran.com — Okuyan mealiyle ara (birincil)
+        fun searchQuranCom(term: String) {
             try {
                 val encoded = java.net.URLEncoder.encode(term, "UTF-8")
-                val url = "https://api.alquran.cloud/v1/search/$encoded/all/tr.diyanet"
+                val url = "https://api.quran.com/api/v4/search?q=$encoded&size=$size&page=1&language=tr&translations=$okuyanId"
                 val conn = (URL(url).openConnection() as HttpURLConnection).also {
-                    it.connectTimeout = 12_000
-                    it.readTimeout = 20_000
+                    it.connectTimeout = 12_000; it.readTimeout = 20_000
                     it.setRequestProperty("Accept", "application/json")
                 }
                 if (conn.responseCode != HttpURLConnection.HTTP_OK) return
                 val json = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-                val matches = JSONObject(json).optJSONObject("data")?.optJSONArray("matches") ?: return
-                for (i in 0 until minOf(matches.length(), size)) {
-                    val m = matches.getJSONObject(i)
-                    val sNum = m.optJSONObject("surah")?.optInt("number", -1) ?: -1
-                    val vNum = m.optInt("numberInSurah", -1)
-                    if (sNum <= 0 || vNum <= 0) continue
+                val arr = JSONObject(json).optJSONObject("search")?.optJSONArray("results") ?: return
+                for (i in 0 until arr.length()) {
+                    if (results.size >= size) break
+                    val r = arr.getJSONObject(i)
+                    val parts = r.optString("verse_key", "").split(":")
+                    if (parts.size != 2) continue
+                    val sNum = parts[0].toIntOrNull() ?: continue
+                    val vNum = parts[1].toIntOrNull() ?: continue
                     val key = "$sNum:$vNum"
                     if (seen.add(key)) {
                         val meta = ALL_SURAHS.getOrNull(sNum - 1) ?: continue
-                        results.add(VerseSearchResult(sNum, vNum, meta.nameTr, "", stripHtml(m.optString("text", ""))))
+                        val translationsArr = r.optJSONArray("translations")
+                        val trText = if (translationsArr != null && translationsArr.length() > 0)
+                            stripHtml(translationsArr.getJSONObject(0).optString("text", ""))
+                        else ""
+                        results.add(VerseSearchResult(sNum, vNum, meta.nameTr, r.optString("text", ""), trText))
                     }
                 }
             } catch (_: Exception) {}
         }
 
-        searchAlQuranCloud(effectiveQuery)
-        // AI modunda genişletilmiş terim de orijinalden farklıysa onu da ara
-        if (isAiMode && effectiveQuery != query && results.size < size) {
-            searchAlQuranCloud(query)
-        }
+        searchQuranCom(effectiveQuery)
+        if (isAiMode && effectiveQuery != query && results.size < size) searchQuranCom(query)
 
-        // 2. quran.com — yedek (özellikle Arapça terim aramaları için)
+        // 2. alQuran.cloud — yedek (Türkçe terim aramaları için daha iyi)
         if (results.size < 3) {
             try {
                 val encoded = java.net.URLEncoder.encode(effectiveQuery, "UTF-8")
-                val url = "https://api.quran.com/api/v4/search?q=$encoded&size=$size&page=1&language=tr"
+                val url = "https://api.alquran.cloud/v1/search/$encoded/all/tr.diyanet"
                 val conn = (URL(url).openConnection() as HttpURLConnection).also {
-                    it.connectTimeout = 12_000
-                    it.readTimeout = 20_000
+                    it.connectTimeout = 12_000; it.readTimeout = 20_000
                     it.setRequestProperty("Accept", "application/json")
                 }
                 if (conn.responseCode == HttpURLConnection.HTTP_OK) {
                     val json = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-                    val arr = JSONObject(json).optJSONObject("search")?.optJSONArray("results")
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) {
-                            if (results.size >= size) break
-                            val r = arr.getJSONObject(i)
-                            val parts = r.optString("verse_key", "").split(":")
-                            if (parts.size != 2) continue
-                            val sNum = parts[0].toIntOrNull() ?: continue
-                            val vNum = parts[1].toIntOrNull() ?: continue
-                            val key = "$sNum:$vNum"
-                            if (seen.add(key)) {
-                                val meta = ALL_SURAHS.getOrNull(sNum - 1) ?: continue
-                                val translationsArr = r.optJSONArray("translations")
-                                val trText = if (translationsArr != null && translationsArr.length() > 0)
-                                    stripHtml(translationsArr.getJSONObject(0).optString("text", ""))
-                                else ""
-                                results.add(VerseSearchResult(sNum, vNum, meta.nameTr, r.optString("text", ""), trText))
+                    val matches = JSONObject(json).optJSONObject("data")?.optJSONArray("matches")
+                    if (matches != null) {
+                        // Ayet numaralarını topla, sonra Okuyan metni quran.com'dan çek
+                        val newVerses = mutableListOf<Pair<Int, Int>>()
+                        for (i in 0 until minOf(matches.length(), size)) {
+                            val m = matches.getJSONObject(i)
+                            val sNum = m.optJSONObject("surah")?.optInt("number", -1) ?: -1
+                            val vNum = m.optInt("numberInSurah", -1)
+                            if (sNum <= 0 || vNum <= 0) continue
+                            if (seen.add("$sNum:$vNum")) newVerses.add(sNum to vNum)
+                        }
+                        // Okuyan mealini quran.com'dan sure bazında çek
+                        val bySurah = newVerses.groupBy { it.first }
+                        for ((sNum, verses) in bySurah) {
+                            val meta = ALL_SURAHS.getOrNull(sNum - 1) ?: continue
+                            try {
+                                val minV = verses.minOf { it.second }
+                                val maxV = verses.maxOf { it.second }
+                                val vUrl = "https://api.quran.com/api/v4/verses/by_chapter/$sNum" +
+                                    "?translations=$okuyanId&verse_number_start=$minV&verse_number_end=$maxV" +
+                                    "&per_page=50&page=1&fields=text_uthmani,verse_number"
+                                val vConn = (URL(vUrl).openConnection() as HttpURLConnection).also {
+                                    it.connectTimeout = 10_000; it.readTimeout = 15_000
+                                    it.setRequestProperty("Accept", "application/json")
+                                }
+                                if (vConn.responseCode == HttpURLConnection.HTTP_OK) {
+                                    val vJson = BufferedReader(InputStreamReader(vConn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                                    val vArr = JSONObject(vJson).optJSONArray("verses") ?: continue
+                                    for (j in 0 until vArr.length()) {
+                                        val v = vArr.getJSONObject(j)
+                                        val vNum = v.optInt("verse_number", -1)
+                                        if (vNum == -1 || verses.none { it.second == vNum }) continue
+                                        val tArr = v.optJSONArray("translations")
+                                        val trText = if (tArr != null && tArr.length() > 0)
+                                            stripHtml(tArr.getJSONObject(0).optString("text", ""))
+                                        else ""
+                                        results.add(VerseSearchResult(sNum, vNum, meta.nameTr, v.optString("text_uthmani", ""), trText))
+                                    }
+                                }
+                            } catch (_: Exception) {
+                                verses.forEach { (_, vNum) ->
+                                    results.add(VerseSearchResult(sNum, vNum, meta.nameTr, "", ""))
+                                }
                             }
                         }
                     }
@@ -1163,7 +1192,7 @@ private fun QuranQAContent(onSelect: (Int) -> Unit) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            "📖 Meal: Diyanet İşleri Başkanlığı",
+                            "📖 Meal: Mehmet Okuyan",
                             style = MaterialTheme.typography.labelSmall,
                             color = Green700.copy(alpha = 0.7f)
                         )
