@@ -251,7 +251,7 @@ private suspend fun searchVerses(
                     val key = "$sNum:$vNum"
                     if (seen.add(key)) {
                         val meta = ALL_SURAHS.getOrNull(sNum - 1) ?: continue
-                        results.add(VerseSearchResult(sNum, vNum, meta.nameTr, "", m.optString("text", "")))
+                        results.add(VerseSearchResult(sNum, vNum, meta.nameTr, "", stripHtml(m.optString("text", ""))))
                     }
                 }
             } catch (_: Exception) {}
@@ -496,7 +496,14 @@ private fun saveBookmark(context: Context, bookmark: MealBookmark?) {
 // ─── Yardımcı fonksiyonlar ───────────────────────────────────────────────────
 
 private fun stripHtml(text: String): String =
-    text.replace(Regex("<[^>]+>"), "").trim()
+    text.replace(Regex("<[^>]+>"), "")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .trim()
 
 private object OkuyanIdCache {
     @Volatile var id: Int? = null
@@ -1154,6 +1161,11 @@ private fun QuranQAContent(onSelect: (Int) -> Unit) {
                             "Meal hakkında soru sor; ilgili ayetler referans gösterilerek yanıtlansın.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            "📖 Meal: Diyanet İşleri Başkanlığı",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Green700.copy(alpha = 0.7f)
                         )
                     }
                 }
